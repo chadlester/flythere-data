@@ -34,8 +34,10 @@ First line "# Data YYYY-MM-DD", then for each airport an A line followed by its 
     F  label  frequency  note
     M  remark
 
-diagrams.tsv: "# Cycle YYNN from_date to_date", then ident TAB pdf names (comma separated).
-A diagram is https://aeronav.faa.gov/d-tpp/YYNN/<pdf name>.
+diagrams.tsv: "# Cycle YYNN from_date to_date", then for each airport with charts:
+    ident  diagram_pdfs(comma separated, may be empty)  approaches
+where approaches is "name=pdf,pdf|name=pdf|..." (instrument approach plates, in FAA order).
+A chart is https://aeronav.faa.gov/d-tpp/YYNN/<pdf name>.
 """
 import csv
 import datetime
@@ -194,7 +196,7 @@ def main():
                 lid_ident[r["ARPT_ID"].strip()] = site_rows[r["SITE_NO"]][0]
         diag_path = os.path.join(out_dir, "diagrams.tsv")
         n = write_diagrams(metafile, lid_ident, diag_path)
-        print(f"wrote {n} airport diagrams to {os.path.normpath(diag_path)}")
+        print(f"wrote {n} airport diagrams and approaches to {os.path.normpath(diag_path)}")
 
 
 def write_diagrams(metafile, lid_ident, path):
@@ -202,19 +204,29 @@ def write_diagrams(metafile, lid_ident, path):
     def date(text):  # "0901Z  11/26/26"
         m, d, y = text.split()[-1].split("/")
         return f"20{y}-{m}-{d}"
-    pdfs = {}
+    apd, iap = {}, {}
     for a in root.iter("airport_name"):
         ident = lid_ident.get(a.get("apt_ident", "").strip())
         if not ident:
             continue
         for rec in a.findall("record"):
-            if rec.findtext("chart_code") == "APD" and rec.findtext("useraction", "").strip() != "D":
-                pdfs.setdefault(ident, []).append(rec.findtext("pdf_name").strip())
+            if rec.findtext("useraction", "").strip() == "D":
+                continue
+            code, name, pdf = rec.findtext("chart_code"), rec.findtext("chart_name").strip(), rec.findtext("pdf_name").strip()
+            if code == "APD":
+                apd.setdefault(ident, []).append(pdf)
+            elif code == "IAP":
+                plates = iap.setdefault(ident, [])
+                if ", CONT." in name and plates:      # continuation page of the previous approach
+                    plates[-1][1].append(pdf)
+                else:
+                    plates.append([clean(name).replace("|", "/").replace("=", "-"), [pdf]])
     with open(path, "w", encoding="utf-8") as out:
         out.write(f"# Cycle {root.get('cycle')} {date(root.get('from_edate'))} {date(root.get('to_edate'))}\n")
-        for ident, names in sorted(pdfs.items()):
-            out.write(f"{ident}\t{','.join(names)}\n")
-    return len(pdfs)
+        for ident in sorted(set(apd) | set(iap)):
+            plates = "|".join(f"{n}={','.join(p)}" for n, p in iap.get(ident, []))
+            out.write(f"{ident}\t{','.join(apd.get(ident, []))}\t{plates}\n")
+    return len(apd)
 
 
 # Frequency uses, in the order the app lists them.
