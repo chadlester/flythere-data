@@ -1,0 +1,70 @@
+# Rebuilds FlyThere's airport data when the FAA publishes a new 28-day cycle,
+# and publishes it as a GitHub release. The app downloads it from
+# https://github.com/chadlester/flythere-data/releases/latest/download/manifest.json
+name: Rebuild airport data
+
+on:
+  schedule:
+    - cron: "23 13 * * *"     # every day at 13:23 UTC; does nothing unless a new cycle is out
+  workflow_dispatch:           # "Run workflow" button on the Actions tab
+    inputs:
+      force:
+        description: "Rebuild even if this cycle is already published"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write              # to create the release
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Which FAA cycle is in effect
+        id: cycle
+        run: python3 tools/cycle.py | tee -a "$GITHUB_OUTPUT"
+
+      - name: Already published?
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ inputs.force }}" != "true" ] && gh release view "cycle-${{ steps.cycle.outputs.id }}" > /dev/null 2>&1; then
+            echo "Cycle ${{ steps.cycle.outputs.id }} is already published."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download FAA and OurAirports data
+        if: steps.check.outputs.skip != 'true'
+        env:
+          NASR: ${{ steps.cycle.outputs.nasr }}
+          CYCLE: ${{ steps.cycle.outputs.id }}
+        run: |
+          mkdir -p work/faa work/oa
+          curl -fsSL --retry 3 -o work/apt.zip "https://nfdc.faa.gov/webContent/28DaySub/extra/${NASR}_APT_CSV.zip"
+          curl -fsSL --retry 3 -o work/frq.zip "https://nfdc.faa.gov/webContent/28DaySub/extra/${NASR}_FRQ_CSV.zip"
+          unzip -j -o -q work/apt.zip -d work/faa
+          unzip -j -o -q work/frq.zip -d work/faa
+          curl -fsSL --retry 3 -o work/oa/airports.csv https://davidmegginson.github.io/ourairports-data/airports.csv
+          curl -fsSL --retry 3 -o work/oa/runways.csv https://davidmegginson.github.io/ourairports-data/runways.csv
+          curl -fsSL --retry 3 -o work/dtpp.xml "https://aeronav.faa.gov/d-tpp/${CYCLE}/xml_data/d-tpp_Metafile.xml"
+
+      - name: Build
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          python3 tools/build_airports.py work/oa work/faa work/dtpp.xml out
+          python3 tools/pack.py out "${{ steps.cycle.outputs.id }}"
+
+      - name: Publish release
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CYCLE: ${{ steps.cycle.outputs.id }}
+        run: |
+          TAG="cycle-${CYCLE}"
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" out/*.deflate out/manifest.json --latest \
+            --title "FAA cycle ${CYCLE} (effective ${{ steps.cycle.outputs.effective }})" \
+            --notes "Airport data built from the FAA NASR 28-day subscription, the d-TPP index and OurAirports. Not for navigation."
